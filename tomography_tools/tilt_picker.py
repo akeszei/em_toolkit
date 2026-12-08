@@ -2,6 +2,8 @@
 
 ## Author: Alexander Keszei
 ## 2022-05-09: Version 1 adapted from mrc_viewer.py to take in large raw tomo stack files 
+## 2026-11-23: Adapted to make tilt_picker.py, focused on picking contours through the tilt series that can be passed back to IMOD
+
 """
 To Do:
     - Clean up unused functions
@@ -11,30 +13,112 @@ To Do:
     - Center-of-mass snapping on pick?? Might be interesting to have a function try to center the pick? Can add a toggle to enable/disable
 """ 
 
+#region Imports
+
+import tkinter as tk
+from tkinter import colorchooser
+from tkinter.filedialog import askopenfilename
+from tkinter.filedialog import asksaveasfilename
+from tkinter.messagebox import showerror
+from tkinter import ttk
+import numpy as np
+import os, sys, copy, colorsys
+from multiprocessing import Process, Pool
+import time
+try:
+    from PIL import Image as PIL_Image
+    from PIL import ImageTk
+except:
+    print("Problem importing PIL, try installing Pillow via:")
+    print("   $ pip install --upgrade Pillow")
+
+import mrcfile
+import starfile
+import pandas as pd
+try:
+    import cv2 ## for resizing images with a scaling factor
+except:
+    print("Could not import cv2, try installing OpenCV via:")
+    print("   $ pip install opencv-python")
+
+#endregion 
+
+
+#region Utils
+
 def usage():
     print("================================================================================================")
-    print(" Open a stack of MRC/MRCS images and load their processed images into buffer. Use left/right ")
-    print(" up/down arrows to navigate through the stack. You can click on particles of interest and ")
-    print(" use Ctrl + e to extract them into a new .MRCS file useable by downstream programs:")
-    print("    $ tomo_picker.py  <input>.mrcs")
+    print(" Open an IMOD-generated tiltseries and optionally a countour data. Use this program to  ")
+    print(" more easily flip through tiltseries and correct/make new contours to re-run alignment: ")
+    print("    $ tilt_picker.py  <input>.mrc")
     print("------------------------------------------------------------------------------------------------")
     print(" Can set options on loadup to bypass defaults: ")
-    print("           --scale (0.2) : rescale displayed frame images by a value in range (0,inf)")
+    print("           --scale (0.25) : rescale displayed frame images by a value in range (0,inf)")
     print("          --lowpass (10) : set lowpass filter")
     print("             --sigma (3) : set sigma filter contrast ")
+    print("             --i : text file with contour data to load, e.g. from: $ model2point -c tomo.fid contours.txt")
+    print("                                           contour_#   x_pixel   y_pixel   z_pixel")
+
     print("------------------------------------------------------------------------------------------------")
     print(" Keyboard shortcuts: ")
-    print("    Ctrl + e : Save out a '..._extracted.mrcs' file with picked coordinates across the stack")
+    # print("    Ctrl + e : Save out a '..._extracted.mrcs' file with picked coordinates across the stack")
     print("    Ctrl + q : Quit program")
     print("================================================================================================")
     return 
 
-def sigma_contrast(im_array, sigma, DEBUG = True):
+def parse_cmdline(cmds):
+    ## check for help flag 
+    for cmd in cmds:
+        if cmd in ['-h', '--h', '--help', '-help']:
+            print(" Help flag called: %s" % cmd)
+            usage()
+            sys.exit()
+
+    ## set up return variable defaults  
+    scale = 0.25
+    lowpass = 10 
+    sigma = 3
+    input_file = None
+    input_contour_file = None
+
+    ## parse through the commandline entries for specific flags 
+    for i in range(len(cmds)):
+        cmd = cmds[i]
+
+        ## check for input .MRCS or .MRC file 
+        if cmd[-5:].lower() == '.mrcs' or cmd[-4:].lower() == '.mrc':
+            print(" Input file detected: %s" % cmd)
+            input_file = cmd
+
+        if cmd == '--scale':
+            scale = cast_flag_input_to_type(cmds, i, float())
+
+        if cmd == '--lowpass':
+            lowpass = cast_flag_input_to_type(cmds, i, int())
+
+        if cmd == '--sigma':
+            sigma = cast_flag_input_to_type(cmds, i, float())
+
+        if cmd == '--threads' or cmd == '--j':
+            threads = cast_flag_input_to_type(cmds, i, int())
+
+        if cmd == '--i':
+            input_contour_file = cast_flag_input_to_type(cmds, i, str())
+
+
+    ## sanity check necessary inputs are populated 
+    if input_file == None:
+        print(" No input .MRC/.MRCS file was given!")
+        usage()
+        sys.exit()
+
+    return scale, lowpass, sigma, input_file, threads, input_contour_file
+
+def sigma_contrast(im_array, sigma, DEBUG = False):
     """ Rescale the image intensity levels to a range defined by a sigma value (the # of
         standard deviations to keep). Can perform better than auto_contrast when there is
         a lot of dark pixels throwing off the level balancing.
     """
-    import numpy as np
     stdev = np.std(im_array)
     mean = np.mean(im_array)
     minval = mean - (stdev * sigma)
@@ -55,7 +139,7 @@ def sigma_contrast(im_array, sigma, DEBUG = True):
 
     return im_array.astype('uint8')
 
-def lowpass(img, threshold, pixel_size, DEBUG = True):
+def lowpass(img, threshold, pixel_size, DEBUG = False):
     """ An example of a fast implementation of a lowpass filter (not used here)
         ref: https://wsthub.medium.com/python-computer-vision-tutorials-image-fourier-transform-part-3-e65d10be4492
     """
@@ -87,15 +171,6 @@ def lowpass(img, threshold, pixel_size, DEBUG = True):
     f_img = 255 * f_bounded / np.max(f_bounded) ## convert data to grayscale based on the new range
     f_img = f_img.astype(np.uint8)
     return filtered_img, f_img
-
-def get_mrc_files_in_dir(path):
-    files_in_dir = os.listdir(path)
-    images = []
-    for file in files_in_dir:
-        extension = file[-4:]
-        if extension.lower() in [".mrc"]:
-            images.append(os.path.join(path, file))
-    return sorted(images)
 
 def get_fixed_array_index(current_object_number, maximum_number_of_columns):
     """ For a given fixed array width (column max) and object number, return its corresponding array index
@@ -189,7 +264,7 @@ def coord2freq(x, y, fft_width, fft_height, angpix, DEBUG = False):
         print(" ==============================================================================")
     return frequency, difference_vector_magnitude
 
-def resize_image(img_nparray, scaling_factor, DEBUG = True):
+def resize_image(img_nparray, scaling_factor, DEBUG = False):
     """ Uses OpenCV to resize an input grayscale image (0-255, 2d array) based on a given scaling factor
             scaling_factor = float()
     """
@@ -203,18 +278,170 @@ def resize_image(img_nparray, scaling_factor, DEBUG = True):
 
     return resized_im
 
+def check_if_two_ranges_intersect(x0, x1, y0, y1, DEBUG = False):
+    """ For two well-ordered ranges (x0 < x1; y0 < y1), check if there is any intersection between them.
+        See: https://stackoverflow.com/questions/3269434/whats-the-most-efficient-way-to-test-two-integer-ranges-for-overlap/25369187
+        An efficient way to quickly calculate if the erase brush hits a marked coordinate in the image.
+    """
+    ## sanity check input
+    if (x0 > x1):
+        print("ERROR: Incorrect range provided, x0 -> x1 == %s -> %s" % (x0, x1))
+
+    if y0 > y1:
+        print("ERROR: Incorrect range provided, y0 -> y1 == %s -> %s" % (y0, y1))
+
+    if x0 <= y1 and y0 <= x1:
+        if DEBUG:  
+            print(" compare intersection of ranges: [a, b] & [c, d] == [%s, %s] & [%s, %s] :: TRUE" % (x0, x1, y0, y1))
+        return True
+    else:
+        if DEBUG:  
+            print(" compare intersection of ranges: [a, b] & [c, d] == [%s, %s] & [%s, %s] :: FALSE" % (x0, x1, y0, y1))
+        return False
+
+def process_single_image(input_array, scale_factor, pixel_size, lowpass_threshold, sigma):
+    """
+    PARAMETERS
+        im_array = raw data of image as an nparray 
+    RETURNS
+        im_obj = PhotoImage object useable for display on Tk 
+    """
+    ## it is much faster if we scale down the image prior to doing filtering
+    img_scaled = resize_image(input_array, scale_factor)
+
+    grayscale_img_array, ctf_arr = mrc2grayscale(img_scaled, pixel_size / scale_factor, lowpass_threshold)
+
+    img_contrasted = sigma_contrast(grayscale_img_array, sigma)
+
+    return img_contrasted
+
+def parse_contour_file(fname, VERBOSE = True):
+    """
+    Take in contour data text file in the form: 'contour_#  x  y  z', e.g.
+        0  23  41  0
+        0  25  50  1 
+        ...
+    And return a dictionary of the structure: 'contour_#' : [ (x,y,z), ... ]
+    """
+
+    d = dict()
+
+    if not os.path.isfile(fname):
+        ## return a null container 
+        print(" Input file does not exist: ", fname)
+        return d
+
+    ## define the expected column positions for specific headers 
+    COLUMN_contour_index = 0
+    COLUMN_x_pixel = 1
+    COLUMN_y_pixel = 2
+    COLUMN_z_pixel = 3
+
+    
+    with open(fname, "r", encoding="utf-8") as f:
+        counter = 0
+        for l in f:
+            line = l.strip()
+            col_data = line.split()
+
+            current_contour_index = int(col_data[COLUMN_contour_index])
+            current_x = int(float(col_data[COLUMN_x_pixel]))
+            current_y = int(float(col_data[COLUMN_y_pixel]))
+            current_z = int(float(col_data[COLUMN_z_pixel]))
+
+            if len(col_data) != 4:
+                print(" Input contour file (%s) does not contain the expected number of columns, e.g. must be of the structure:")
+                print("              contour_#   x_px  y_px  z_px")
+                continue 
+            else:
+                hex_code_color = get_unique_hexcode(current_contour_index, 30)
+
+                try:
+                    ## check if there already exists a list of coordinates for this given slice 
+                    if str(current_contour_index) in d:
+                        d[str(current_contour_index)][0].append((current_x, current_y, current_z))
+                        counter += 1
+                    else:
+                        d[str(current_contour_index)] = [ [(current_x, current_y, current_z)], hex_code_color]
+                        counter += 1
+                except:
+                    print(" Could not parse column value from contour file")
+
+    if VERBOSE:
+        print(" Read %s contours, containing %s points" % (len(d), counter))
+        i = 0
+        for c in d:
+            print("     Contour #%s :: %s points, %s hex color" % (c, len(d[c][0]), d[c][1]))
+            i+=1
+            if i > 2:
+                print(" ...")
+                break 
+
+
+    return d
+
+def get_unique_hexcode(i, i_max):
+    """
+        i = current index
+    i_max = total expected number of colors we anticipate
+    """
+
+    ## set color based on contour value 
+    hue = i / i_max
+    r, g, b = colorsys.hsv_to_rgb(hue, 0.75, 0.90)
+    ## Convert 0.0-1.0 floats to a standard Hex code
+    hex_color = f"#{int(r*255):02x}{int(g*255):02x}{int(b*255):02x}"
+
+    ## use a while loop here to continue increasing i until we geta unique color?
+    # if hex_color in avoid:
+    #     i = i + 1 
+
+    return hex_color
+
+def distance_score(x1,y1,x2,y2):
+    score = abs(x2 - x1) + abs(y2 - y1)
+
+    return score
+
+def convert_to_linux_newlines(file_path: str) -> None:
+    """
+    Generated by Gemini.
+    Opens a text file, reads it into memory, and overwrites it 
+    ensuring it uses strict Linux (LF) line endings.
+    """
+    # 1. Read the file into memory 
+    # (Python's universal newline mode converts \r\n to \n automatically)
+    with open(file_path, 'r', encoding='utf-8') as f:
+        content = f.read()
+    
+    # 2. Write the data back out with strict Linux line endings
+    with open(file_path, 'w', newline='\n', encoding='utf-8') as f:
+        f.write(content)
+
+    return 
+
+
+#endregion 
+
+
+#region Class MrcData
 class MrcData():
     """
     A class object for loading an .MRC/.MRCS image and handling its accompanying data (e.g. processed images, associated coordinates, ...). Initialize this object with the file and desired default parameters:
         mrcdata = MrcData(image_name, scale_factor, lowpass_threshold, sigma_contrast)
     """
 
-    def __init__(self, fname, input_scale = 0.25, input_lowpass = 10, input_sigma = 3):
+    def __init__(self, fname, input_scale = 0.25, input_lowpass = 10, input_sigma = 3, threads = 4, input_contour_file = None):
         print("=========================================")
         print("      MrcData class initialized")
         print("-----------------------------------------")
         print(" Unpacking MRC data from: %s" % fname)
 
+        self.threads = threads
+        if self.threads > 1:
+            self.PARALLEL_PROCESSING = True
+        else: 
+            self.PARALLEL_PROCESSING = False
         self.scale_factor = input_scale
         self.lowpass_threshold = input_lowpass
         self.sigma_contrast = input_sigma
@@ -222,35 +449,166 @@ class MrcData():
         self.fname = fname
         self.coordinates_raw = {} ## expected structure: { str(slice_index) : [ (x1, y1), ... (x, y) ], ... }, coordinates are in original pixel dimensions 
         self.process_raw_data()
+    
+        self.contour_data = dict() ## expected structure is a string for the contour number, then a list containing a list of coordinates for each contour point and the color hexcode for that given contour: { 'contour_#' : [ [(x,y,z), ...], 'hex_code' ] }
+
+        if input_contour_file is not None:
+            print(" Loading contour data from file: ", input_contour_file)
+            self.contour_data = parse_contour_file(input_contour_file)
+
 
         return
 
-    def add_coordinate(self, slice_index, x, y, box_width):
+    def add_coordinate(self, slice_index, x, y, box_width, SCALE_FACTOR = -1):
         """
         PARAMETERS 
             slice_index = which z stack these coordinates belong to
             x, y = pixel position of the coordinate in the scaled image 
             box_width = size of the box (in Angstroms) for a particle to check for clashes
+            SCALE_FACTOR = default is negative, which reads scale factor from self.scale_factor, add in specific value to use a custom scaling factor when running this function
         """
-        ## interpolate the picked coordinates back to the raw image coordinates 
-        x = int(x / self.scale_factor) 
-        y = int(y / self.scale_factor) 
+        if SCALE_FACTOR < 0:
+            ## interpolate the picked coordinates back to the raw image coordinates 
+            x = int(x / self.scale_factor) 
+            y = int(y / self.scale_factor)
+        else:
+            x = int(x / SCALE_FACTOR)
+            y = int(y / SCALE_FACTOR)
         box_width_px = int(box_width / self.pixel_size)
 
         ## check if there already exists a list of coordinates for this given slice 
         if str(slice_index) in self.coordinates_raw:
-            ## check if the pick is a clash with any coordinates
-            if self.is_clashing(x, y, box_width_px, self.coordinates_raw[str(slice_index)], slice_index):
-                print(" New coordinate clashes with existing coordinate")
-                pass
+
+            ## negative box values mean to avoid checking clashes
+            if box_width > 0:
+
+                ## check if the pick is a clash with any coordinates
+                if self.is_clashing(x, y, box_width_px, self.coordinates_raw[str(slice_index)], slice_index):
+                    print(" New coordinate clashes with existing coordinate")
+                    pass
+                else:
+                    self.coordinates_raw[str(slice_index)].append((x, y))
+                    print(" Adding coordinate to slice: %s -> (%s, %s)" % (slice_index, x, y))
             else:
-                self.coordinates_raw[str(slice_index)].append((x, y))
-                print(" Adding coordinate to slice: %s -> (%s, %s)" % (slice_index, x, y))
+                self.coordinates_raw[str(slice_index)].append((x, y))    
 
         else:
             self.coordinates_raw[str(slice_index)] = [(x, y)]
             print(" Adding coordinate to slice: %s -> (%s, %s)" % (slice_index, x, y))
         return 
+
+    def add_contour_point(self, contour_index, x, y, z, SCALE_FACTOR = -1):
+        if SCALE_FACTOR < 0:
+            ## interpolate the picked coordinates back to the raw image coordinates 
+            x = int(x / self.scale_factor) 
+            y = int(y / self.scale_factor)
+        else:
+            x = int(x / SCALE_FACTOR)
+            y = int(y / SCALE_FACTOR)
+
+        print(" Add point to contour: ")
+        print("    contour idx = ", contour_index)
+        print("          point = (%s, %s, %s)" % (x, y, z))
+
+        if str(contour_index) in self.contour_data:
+            ## add or update the point for this contour at the given z slice 
+            current_contour_data = self.contour_data[str(contour_index)]
+            ## remove any points that have the same z value  
+            remove_points_from_z = [p for p in current_contour_data[0] if p[2] != z]
+            ## add the new point to the contour list 
+            remove_points_from_z.append((x,y,z))
+            ## update the contour data on the object 
+            self.contour_data[str(contour_index)][0] = remove_points_from_z
+
+        return 
+
+    def remove_contour_point(self, contour_index, z):
+
+        print(" Remove any points for contour #%s on slice %s" % (contour_index, z))
+
+        if str(contour_index) in self.contour_data:
+            ## add or update the point for this contour at the given z slice 
+            current_contour_data = self.contour_data[str(contour_index)]
+            ## remove any points that have the same z value  
+            remove_points_from_z = [p for p in current_contour_data[0] if p[2] != z]
+            ## update the contour data on the object 
+            self.contour_data[str(contour_index)][0] = remove_points_from_z
+
+        return 
+
+    def create_contour(self, VERBOSE = True):
+        ## find the indexes that exist 
+        if len(self.contour_data) > 0:
+            ## get the indices
+            idxs = [] 
+            for i in self.contour_data:
+                idxs.append(int(i))
+            
+            ## increment from the largest existing number 
+            idxs.sort()
+            new_value = idxs[-1] + 1
+
+            ## prepare the new contour data structure: [ [], hex_code ]
+            hex_code_color = get_unique_hexcode(new_value, 30)
+            self.contour_data[str(new_value)] = [ [], hex_code_color]
+
+        else:
+            new_value = 1
+
+            ## prepare the new contour data structure: [ [], hex_code ]
+            hex_code_color = get_unique_hexcode(new_value, 30)
+            self.contour_data[str(new_value)] = [ [], hex_code_color]
+
+        if VERBOSE: print(" New contour created: #%s" % new_value)
+        ## set the new contour as the active one by returning the new value for the MainUI to read and set 
+        return new_value
+
+    def delete_contour(self, i, VERBOSE = True):
+        if not str(i) in self.contour_data:
+            print(" WARNING : Tried to delete contour (#%s) that doesnt exist!" % i)
+            return 0
+
+        nearby_contour = i - 1
+        if nearby_contour == 0:
+            nearby_contour = 1
+
+        ## delete it
+        del self.contour_data[str(i)]
+
+        ## re-assign contour indices to fill up the empty space left after deletion 
+        d = dict()
+        counter = 1
+        for k in self.contour_data:
+            d[str(counter)] = self.contour_data[k]
+            counter += 1
+
+        self.contour_data = d
+
+        if VERBOSE: print(" Deleted contour #%s" % i)
+        return nearby_contour
+
+    def get_nearest_contour(self, input_x, input_y, input_z):
+        print(" Get nearest contour to point: (%s, %s, %s)" % (input_x,input_y,input_z))
+
+        contour = 1
+
+        ## find all the points on the the current slice 
+        points_on_z_slice = []
+        for c_str in self.contour_data:
+            for p in self.contour_data[c_str][0]:
+                x, y, z = p[0], p[1], p[2]
+                if z == input_z:
+                    ## calculate the neighbour score
+                    nearness = distance_score(x, y, input_x, input_y)
+                    points_on_z_slice.append( (int(c_str), nearness) )
+
+        if len(points_on_z_slice) > 0:
+            ## sort list of points by the nearness score and get the first entry, which has the lowest score (and is cloest)
+            points_on_z_slice.sort(key=lambda x: x[1])
+            return points_on_z_slice[0][0]
+
+
+        return contour
 
     def is_clashing(self, input_x, input_y, box_width, coordinates, slice_index, DEBUG = False):
         """
@@ -276,37 +634,151 @@ class MrcData():
                     return True # for speed, do not check further coordinates (may have to click multiple times for severe overlaps)
         return False
 
+    def remove_coordinate(self, slice_index, x, y, DEBUG = False):
+        if DEBUG: print(" Remove coordinate: (%s, %s, %s)" % (x, y, slice_index))
+        self.coordinates_raw[str(slice_index)].remove((x, y))
+        return 
+    
+    def clear_coordinates_from_slice(self, slice_index):
+        print(" Clear coordinates from slice: %s" % slice_index)
+        if str(slice_index) in self.coordinates_raw:
+            del self.coordinates_raw[str(slice_index)]
+        else:
+            print(" Warning :: no coordinates were detected for this slice to clear! Ignoring request.")
+        return 
+
+    def remove_clashes_above_below(self, z, clash_z_distance_Ang, clash_xy_distance_Ang, DEBUG = True):
+        ## determine the number of slices above & below we need to collate particle coordinates from 
+        z_clash_half_distance_px = int((clash_z_distance_Ang / self.pixel_size)/2)
+        xy_clash_half_distance_px = int((clash_xy_distance_Ang / self.pixel_size) / 2)
+
+        if DEBUG: print(" REMOVE clashes from planes above/below slice %s (clash distance = %s Ang, %s slices above/below)" % (z, clash_z_distance_Ang, z_clash_half_distance_px))
+
+        ## collate the coordinate data for each slice above & below by this half distance
+        coordinates_above_below = []
+        for i in range(z_clash_half_distance_px + 1):
+            if i == 0:
+                continue 
+            positive_slice = z + i
+            if str(positive_slice) in self.coordinates_raw:
+                for coordinate in self.coordinates_raw[str(positive_slice)]:
+                    coordinates_above_below.append(coordinate)
+            negative_slice = z + (i*-1)
+            if str(negative_slice) in self.coordinates_raw:
+                for coordinate in self.coordinates_raw[str(negative_slice)]:
+                    coordinates_above_below.append(coordinate)
+        if DEBUG: print(" ... %s coordinates were found within the clash distance above " % len(coordinates_above_below))
+
+        ## iterate over the current coordinate list and remove clashes from the identified coordinates in the above/below planes 
+        erase_coordinates = [] # avoid changing dictionary until after iteration complete
+        ## find all coordinates that clash
+        if str(z) in self.coordinates_raw:
+            if len(self.coordinates_raw[str(z)]) > 0:
+                for coord in self.coordinates_raw[str(z)]:
+                    ## set up a flag to capture when this coordinate is found to be clashing early 
+                    CLASH_DETECTED = False
+                    ## get each coordinate on the current slice we are evaluating  
+                    current_x = coord[0]
+                    current_y = coord[1]
+                    ## for each coordinate on the current slice, check if it clashes with any points in the planes above/below
+                    for coord_above_below in coordinates_above_below:
+                        ## on the first clash we find, avoid further calculation by setting this flag to True and existing this nested for loop 
+                        if CLASH_DETECTED: break 
+                        ## for the point above/below, establish its clash limits 
+                        x_max = int(coord_above_below[0] + xy_clash_half_distance_px)
+                        x_min = int(coord_above_below[0] - xy_clash_half_distance_px)
+                        y_max = int(coord_above_below[1] + xy_clash_half_distance_px)
+                        y_min = int(coord_above_below[1] - xy_clash_half_distance_px)
+
+                        if check_if_two_ranges_intersect(current_x - xy_clash_half_distance_px, current_x + xy_clash_half_distance_px, x_min, x_max, DEBUG = False): # x0, x1, y0, y1
+                            if check_if_two_ranges_intersect(current_y - xy_clash_half_distance_px, current_y + xy_clash_half_distance_px, y_min, y_max, DEBUG = False): # x0, x1, y0, y1
+                                erase_coordinates.append(coord)
+                                CLASH_DETECTED = True
+                                ## if the coordinate is added, we can move to the next coordinate immediately 
+                    ## if we reach here we can continue early to the next coordinate  
+                    if CLASH_DETECTED: continue 
+
+        for (x, y) in erase_coordinates:
+            self.remove_coordinate(z, x, y)
+
+        return 
+
     def process_raw_data(self):
         ## reset the processed data variable 
         self.processed_data = list()
+        start_time = time.time() ## for images >500px, there is a speed up when using 8 threads on my laptop (~4.7s versus ~10.1s), for smaller images it may actually be faster to avoid the overhead needed to set up parallel processing!
 
-        for z_slice in range(self.z):
-            print("----------------------------------------------")
-            print(" Processing slice :: %s " % z_slice)
-            ## find the raw mrc data for the corresponding slice 
-            slice_array = self.raw_data[z_slice,:,:]
 
-            im_obj = self.process_single_image(slice_array)
-            ## pack the processed image object into the mrcdata holder variable 
-            self.processed_data.append(im_obj)
+        if self.PARALLEL_PROCESSING:
+            print(" Parallel processing :: %s threads" % self.threads)
+            ## multithreading set up
+            tasks = []
+            for z_slice in range(self.z):
+                ## find the raw mrc data for the corresponding slice 
+                slice_array = self.raw_data[z_slice,:,:]
+                ## load each slice to be processed into the working batch 
+                tasks.append(slice_array) 
+
+            ### use Pool to split the working batch across threads with a target function  
+            try:
+                ## define total workset inputs
+                dataset = []
+                for task in tasks:
+                    dataset.append((task, self.scale_factor, self.pixel_size, self.lowpass_threshold, self.sigma_contrast))
+                
+                ## prepare pool of workers
+                pool = Pool(self.threads)
+                ## assign workload to pool
+                results = pool.starmap(process_single_image, dataset)
+                ## close the pool from recieving any other tasks
+                pool.close()
+                ## merge with the main thread, stopping any further processing until workers are complete
+                pool.join()
+
+            except KeyboardInterrupt:
+                print("Multiprocessing run killed")
+                pool.terminate()
+
+            for result in results:
+                ## cast each processed image as a PhotoImage obj
+                im_obj = get_PhotoImage_obj(result)
+
+                self.processed_data.append(im_obj)
+                print(" # z-slices processed = ", len(self.processed_data), end="\r", flush=True)
+
+        else:
+            for z_slice in range(self.z):
+                print(" # z-slices processed = ", z_slice + 1, end="\r", flush=True)
+                
+                ## find the raw mrc data for the corresponding slice 
+                slice_array = self.raw_data[z_slice,:,:]
+
+                im_arr = process_single_image(slice_array, self.scale_factor, self.pixel_size, self.lowpass_threshold, self.sigma_contrast)
+
+                im_obj = get_PhotoImage_obj(im_arr)
+
+                self.processed_data.append(im_obj)
+
+        print()
+        end_time = time.time()
+        total_time_taken = end_time - start_time
+        print("... runtime = %.2f sec" % total_time_taken)
 
         return  
     
-    def process_single_image(self, input_array):
+    def get_processed_slice_unscaled_as_array(self, z_slice, DEBUG = True):
         """
-        PARAMETERS
-            im_array = raw data of image as an nparray 
-        RETURNS
-            im_obj = PhotoImage object useable for display on Tk 
+        For template generation and picking, use an uncompressed image for all work 
         """
+        ## find the raw mrc data for the corresponding slice 
+        slice_array = self.raw_data[z_slice,:,:]
         ## it is much faster if we scale down the image prior to doing filtering
-        img_scaled = resize_image(input_array, self.scale_factor)
-        grayscale_img_array, grayscale_fft_array = mrc2grayscale(img_scaled, self.pixel_size / self.scale_factor, self.lowpass_threshold)
+        grayscale_img_array = mrc2grayscale(slice_array, self.pixel_size, self.lowpass_threshold)
         img_contrasted = sigma_contrast(grayscale_img_array, self.sigma_contrast)  
-        im_obj = get_PhotoImage_obj(img_contrasted)
+        # im_obj = get_PhotoImage_obj(img_contrasted)
+        if DEBUG: print("  get_processed_slice_unscaled_as_array -> ", type(img_contrasted), img_contrasted.shape)
+        return img_contrasted 
 
-        return im_obj  
-    
     def resize_images(self, new_scale_factor):
         print(" Rescale processed images: %s" % new_scale_factor)
         if new_scale_factor == self.scale_factor:
@@ -434,14 +906,284 @@ class MrcData():
         input_mrcs.close()
         return
 
+    def write_star_coordinates(self, save_path, save_fname, tomo_name = "", DEBUG = False):
+        
+        if len(tomo_name) == 0:
+            tomostar = os.path.splitext(os.path.basename(self.fname))[0] + ".tomostar"
+            tomo_name = os.path.splitext(os.path.basename(self.fname))[0]
+        else:
+            tomostar = tomo_name + ".tomostar"
+
+        columns = ["rlnCoordinateX", "rlnCoordinateY", "rlnCoordinateZ", "rlnMicrographName", "rlnTomoName" ]
+        df = pd.DataFrame(columns=columns)
+        ## prepare the coordinates as a dataframe, where columns are the datavalues 
+        counter = 0
+        for slice in self.coordinates_raw:
+            for coord in self.coordinates_raw[slice]:
+                counter += 1
+                if DEBUG: print(" write_star_coordinates :: slice = %s, coord = %s" % (slice, coord))
+                x, y = coord
+                z = int(slice)
+                df.loc[len(df)] = {
+                    "rlnCoordinateX" : x, 
+                    "rlnCoordinateY" : y, 
+                    "rlnCoordinateZ" : z, 
+                    "rlnMicrographName" : tomostar,
+                    "rlnTomoName" : tomo_name
+                }
+
+        # print(df)
+        
+        ## write the dataframe using starfile package 
+        starfile.write(df, os.path.join(save_path, save_fname))
+
+
+        print(" Write star file: ")
+        print("        star file = ", os.path.join(save_path, save_fname))
+        print("    # coordinates = ", counter)
+        print("     tomostar str = ", tomostar)
+
+        ## not super efficient, but we can re-write the file to ensure LF line endings if running on Windows
+        if os.name == 'nt':
+            print("     ... Windows OS detected :: converting star file to LF line endings")
+            convert_to_linux_newlines(os.path.join(save_path, save_fname))
+
+        return
+
+    def parse_starfile_df(self, df, DEBUG = True):
+        ## clear existing star coordinate data 
+        self.coordinates_raw = {}
+
+        if DEBUG: print(" Parse input star dataframe:\n", df )
+        ## get the max number of z slices in the data structure 
+        max_z = self.z        
+
+        ## check we have the expected rlnColumnNames present 
+        expected_columns = {"rlnCoordinateX", "rlnCoordinateY", "rlnCoordinateZ", "rlnMicrographName", "rlnTomoName" }
+        if not expected_columns.issubset(df.columns):
+            print(" ERROR :: Input star file data lacks expected columns")
+            print( expected_columns)
+
+        ## iterate through the dictionary to set the coordinates 
+        particle_count = 0
+        for index, row in df.iterrows():
+            x = int(row['rlnCoordinateX'] )
+            y = int(row['rlnCoordinateY'] )
+            z = int(row['rlnCoordinateZ'] )
+            particle_count += 1
+            try:
+                tomostar_str = row['rlnMicrographName']
+            except:
+                print(" WARNING :: Missing rlnMicrographName column was missing, skipping")
+                tomostar_str = ""
+
+            try:
+                tomo_name_str = row['rlnTomoName']
+            except:
+                print(" WARNING :: Missing rlnTomoName column was missing, skipping")
+                tomo_name_str = ""
+
+            ## check if there already exists a list of coordinates for this given slice 
+            if str(z) in self.coordinates_raw:
+                self.coordinates_raw[str(z)].append((x, y))    
+            ## otherwise initialize the dictionary with the slice 
+            else:
+                self.coordinates_raw[str(z)] = [(x, y)]
+
+        if DEBUG:
+            print(" Imported %s coordinates:" % particle_count)
+            counter = 0
+            for z in self.coordinates_raw:
+                if len(self.coordinates_raw[z]) > 1:
+                    counter += 1
+                    print("    ", self.coordinates_raw[z][0])
+                    if counter == 2:
+                        print("    ", self.coordinates_raw[z][0])
+                        print("     ...")
+                        break 
+
+
+        ## update the tomostar string
+        print( " WIP add parsing of tomostar and tomoName data into mainUI widgets ")         
+        return tomostar_str
+
+    def shift_coordinates_by_axis(self, axis, dist):
+        # print(" shift coords %s px along %s" % (dist, axis))
+
+        ## shift by z
+        if axis == 'z':
+            ## since the data structure has string as its keys, we need to build a new dictionary entirely to shift the coordinates up or down
+            updated_d = {}
+
+            if dist == 'flip':
+                z_max = self.z
+                for z_str in self.coordinates_raw:
+                    z_int = int(z_str)
+                    new_z = z_max - z_int
+                    print(" %s -> %s" % (z_int, new_z))
+                    updated_d[str(new_z)] = self.coordinates_raw[z_str]
+
+            else:
+                for z_str in self.coordinates_raw:
+                    z_int = int(z_str)
+                    new_z = z_int + dist
+                    if 0 > new_z > len(self.coordinates_raw):
+                        continue 
+                    else:
+                        updated_d[str(new_z)] = self.coordinates_raw[z_str]
+
+            self.coordinates_raw = updated_d
+        elif axis == 'x':
+            ## shift x
+            ## x and y data are lists of tuples, so we need to make a fresh list and replace the existing one for each slice 
+            for z in self.coordinates_raw:
+                new_points = []
+                for x,y in self.coordinates_raw[z]:
+                    new_coord = (x + dist, y)
+                    new_points.append(new_coord)
+                self.coordinates_raw[z] = new_points
+        elif axis == 'y':
+            ## shift y
+            for z in self.coordinates_raw:
+                new_points = []
+                for x,y in self.coordinates_raw[z]:
+                    new_coord = (x, y + dist)
+                    new_points.append(new_coord)
+                self.coordinates_raw[z] = new_points
+
+        return 
+
+    def get_masked_processed_slice(self, slice_index, opacity = 0.7, HIDE_WHITE_MASK = False):
+        print(" get_masked_processed_slice")
+        ## grab the current processed slice raw data as an array 
+        current_img = self.get_processed_slice_unscaled_as_array(slice_index)
+
+        ## grab the slice from the mask array 
+        mask_xy = self.binary_mask[slice_index]
+
+        ## prep the black & white versions of the image by shifting negative (black) or positive (white) based on the opacity value then clipping back in grayscale range
+        img_black = np.clip(current_img - (255*opacity), 0, 255)
+        if not HIDE_WHITE_MASK:
+            img_white = np.clip(current_img + (255*opacity), 0, 255)
+        else:
+            img_white = current_img
+
+        ## cut the images by the mask 
+        img_black = (1 - mask_xy) * img_black
+        img_white = mask_xy * img_white
+
+        ## merge the two parts of the image 
+        masked_arr = img_black + img_white
+
+        masked_arr = resize_image(masked_arr, self.scale_factor)
+        return masked_arr
+
+    def edit_binary_mask(self, x, y, z, size, v, depth):
+        size_halfwidth = int(size / 2)
+        x_max = int(x + size_halfwidth)
+        x_min = int(x - size_halfwidth)
+        y_max = int(y + size_halfwidth)
+        y_min = int(y - size_halfwidth)
+
+        print(" depth = ", depth, " type: ", type(depth))
+
+        depth = abs(depth)
+
+        if depth <= 0:
+            self.binary_mask[z, y_min:y_max, x_min:x_max ] = v
+        else:
+            for i in range(depth + 1):
+
+                if i == 0:
+                    # print(" edit binary mask z-plane: ", z)
+                    self.binary_mask[z, y_min:y_max, x_min:x_max ] = v
+                else:
+                    z_above = z + i 
+                    z_below = z - i
+                    if z_above <= self.z:
+                        # print(" edit binary mask z-plane: ", z_above)
+                        self.binary_mask[z_above, y_min:y_max, x_min:x_max ] = v
+                    if z_below >= 0:
+                        # print(" edit binary mask z-plane: ", z_below)
+                        self.binary_mask[z_below, y_min:y_max, x_min:x_max ] = v
+
+        return x_min, x_max, y_min, y_max
+
+    def write_mask(self, save_path, VERBOSE = True):
+        dtype = self.raw_data.dtype
+        with mrcfile.new(save_path, overwrite=True) as mrcs:
+            mrcs.set_data(self.binary_mask.astype(dtype))
+
+            if VERBOSE:
+                print("======================================")
+                print(" write_mask ")
+                print("--------------------------------------")
+                print("  name = %s" % save_path)
+                print("  dimensions = (%s, %s, %s)" % (self.binary_mask.shape[2], self.binary_mask.shape[1], self.binary_mask.shape[0]))
+                print("  data type = %s" % dtype)
+
+        return 
+
+    def get_contour_color(self, i):
+        print(" Get contour hex code color for contour value: ", i)
+        if len(self.contour_data) == 0:
+            return "#969696"
+
+        if not str(i) in self.contour_data:
+            return "#969696"
+
+        return self.contour_data[str(i)][1]
+
+    def set_contour_color(self, i, input_color):
+        print(" Get contour hex code color for contour value: ", i)
+        if len(self.contour_data) == 0:
+            print(" No contour data to set color with")
+            return
+
+        if not str(i) in self.contour_data:
+            print(" No contour data for index value of: ", i)
+            return 
+        
+        self.contour_data[str(i)][1] = input_color
+        return 
+
+    def write_contour_file(self,output_fpath):
+        """
+        Contour data is structured as:
+            { 
+                'contour_#' : [ 
+                                [(x,y,z), ...], 'hex_code' 
+                              ] 
+            }
+        The text file needs to be output in a way that is supported by imod point2model with -c option:
+            contour_n       x       y       z
+            ...
+
+        """
+        print(" MrcData :: write_contour_file: ", output_fpath)
+
+        if len(self.contour_data) == 0:
+            print("    ... no contour data to write into file. ")
+            return 
+
+        ## write the data out with strict Linux line endings
+        with open(output_fpath, 'w', newline='\n', encoding='utf-8') as f:
+            for c_str in self.contour_data:
+                for x,y,z in self.contour_data[c_str][0]:
+                    f.write('%s \t %s \t %s \t %s \n' % (c_str, x, y, z))
+                    # print('%s \t %s \t %s \t %s' % (c_str, x, y, z))
+
+        return 
+
+#endregion
 
 class MainUI:
-    def __init__(self, instance, input_scale, input_lowpass, input_sigma, input_file):
+    def __init__(self, instance, input_scale, input_lowpass, input_sigma, input_file, input_threads, input_contour_file):
         self.instance = instance
-        instance.title("Tomography picker")
+        instance.title("Tiltseries picker")
         # instance.geometry("520x500") ## geometry now set by a function 
 
-        ## CLASS VARIABLES
+        #region CLASS VARIABLES
         self.displayed_widgets = list() ## container for all widgets packed into the main display UI, use this list to update each
         self.display_data = list() ## container for the image objects for each displayed widgets (they must be in the scope to be drawn)
                                    ## in this program, display_data[0] will contain the scaled .jpg-style image; while display_data[1] will contain the display-ready CTF for that image
@@ -453,7 +1195,7 @@ class MainUI:
         self.lowpass_threshold = input_lowpass
         self.sigma_contrast = input_sigma
         self.SHOW_PICKS = tk.BooleanVar(instance, True)
-        self.picks_diameter = 1000 ## Angstroms, `picks' are clicked particles by the user
+        self.picks_diameter = 250 ## Angstroms, `picks' are clicked particles by the user
         self.picks_color = 'red'
         # self.coordinates = dict() ## list of picked points
         self.SHOW_SCALEBAR = tk.BooleanVar(instance, False)
@@ -464,6 +1206,10 @@ class MainUI:
         self.slice_index = 0 ## index of the list of known mrc files int he directory to view
         self.working_dir = "."
         self.SPEED_OVER_ACCURACY = tk.BooleanVar(instance, True)
+        self.ACTIVE_CONTOUR = 1
+        self.SELECT_CONTOUR_LEFT_CLICK = False
+
+        #endregion
 
         ## MENU BAR LAYOUT
         self.initialize_menubar(instance)
@@ -471,72 +1217,101 @@ class MainUI:
         ## MAIN WINDOW WITH SCROLLBARS
         self.viewport_frame = viewport_frame =  ttk.Frame(instance)
 
+
+        #region Create widgets 
         right_side_panel_fontsize = 10
 
-        ## MRC INFO
         self.iminfo_header = tk.Label(instance, font=("Helvetica, 16"), text="MRC info")
-        self.iminfo_header.grid(row = 1, column = 1, columnspan = 2) #, sticky = (tk.N, tk.W))
-
         self.MRC_dimensions_LABEL = tk.Label(instance, font=("Helvetica", right_side_panel_fontsize), text="(%s, %s, %s)" % ('x', 'y', 'z'))
-        self.MRC_dimensions_LABEL.grid(row = 2, column = 1, columnspan = 2)
-
         self.MRC_angpix_LABEL = tk.Label(instance, font=("Helvetica", right_side_panel_fontsize), text="%s Å/px" % '1')
-        self.MRC_angpix_LABEL.grid(row = 3, column = 1, columnspan = 2)
-
         self.MRC_displayed_angpix_LABEL = tk.Label(instance, font=("Helvetica", right_side_panel_fontsize), text="Display @ %s Å/px" % '2')
-        self.MRC_displayed_angpix_LABEL.grid(row = 4, column = 1, columnspan = 2)
-
-
-        ## DISPLAY SETTINGS
         self.separator = ttk.Separator(instance, orient='horizontal')
-        self.separator.grid(row=5, column =1, columnspan = 2, sticky=tk.EW)
         self.settings_header = tk.Label(instance, font=("Helvetica, 16"), text="Display")
-        self.settings_header.grid(row = 6, column = 1, columnspan = 2) #, sticky = (tk.N, tk.W))
-
         self.scale_LABEL = tk.Label(instance, font=("Helvetica", right_side_panel_fontsize), text="Scale factor: ")
         self.scale_ENTRY = tk.Entry(instance, width=4, font=("Helvetica", right_side_panel_fontsize))
-        self.scale_LABEL.grid(row = 7, column = 1, sticky = (tk.N, tk.E))
-        self.scale_ENTRY.grid(row = 7, column = 2, sticky = (tk.N, tk.W))
-
         self.lowpass_threshold_LABEL = tk.Label(instance, font=("Helvetica", right_side_panel_fontsize), text="Lowpass: ")
         self.lowpass_threshold_ENTRY = tk.Entry(instance, width=4, font=("Helvetica", right_side_panel_fontsize))
-        self.lowpass_threshold_LABEL.grid(row = 8, column = 1, sticky = (tk.N, tk.E))
-        self.lowpass_threshold_ENTRY.grid(row = 8, column = 2, sticky = (tk.N, tk.W))
-
         self.sigma_contrast_LABEL = tk.Label(instance, font=("Helvetica", right_side_panel_fontsize), text="Sigma: ")
         self.sigma_contrast_ENTRY = tk.Entry(instance, width=4, font=("Helvetica", right_side_panel_fontsize))
-        self.sigma_contrast_LABEL.grid(row = 9, column = 1, sticky = (tk.N, tk.E))
-        self.sigma_contrast_ENTRY.grid(row = 9, column = 2, sticky = (tk.N, tk.W))
-
-        ## OPTIONAL SETTINGS
         self.separator2 = ttk.Separator(instance, orient='horizontal')
-        self.separator2.grid(row=12, column =1, columnspan = 2, sticky=tk.EW)
-        self.optional_header = tk.Label(instance, font=("Helvetica, 16"), text="Particles")
-        self.optional_header.grid(row = 13, column = 1, columnspan = 2) #, sticky = (tk.N, tk.W))
-
-        self.show_picks_TOGGLE = tk.Checkbutton(instance, text='Show particle picks', variable=self.SHOW_PICKS, onvalue=True, offvalue=False, command=self.toggle_SHOW_PICKS)
-        self.show_picks_TOGGLE.grid(row = 14, column = 1, columnspan = 2, sticky = (tk.N, tk.W))
-
+        self.optional_header = tk.Label(instance, font=("Helvetica, 16"), text="Contours")
+        self.show_picks_TOGGLE = tk.Checkbutton(instance, text='Show contours', variable=self.SHOW_PICKS, onvalue=True, offvalue=False, command=self.toggle_SHOW_PICKS)
         self.picks_diameter_LABEL = tk.Label(instance, font=("Helvetica", right_side_panel_fontsize), text="Diameter (Å): ")
-        self.picks_diameter_ENTRY = tk.Entry(instance, width=4, font=("Helvetica", right_side_panel_fontsize))
-        self.picks_diameter_LABEL.grid(row = 15, column = 1, sticky = (tk.N, tk.E))
-        self.picks_diameter_ENTRY.grid(row = 15, column = 2, sticky = (tk.N, tk.W))
+        self.picks_diameter_ENTRY = tk.Entry(instance, width=5, font=("Helvetica", right_side_panel_fontsize))
+        self.write_contours_BUTTON = tk.Button(instance, text="Write contours", font=("Helvetica", 8), command = lambda: self.write_contours_file(), width=12)
+        self.pick_contour_color_LABEL = tk.Label(instance, font=("Helvetica", right_side_panel_fontsize), text="Color: ")
+        self.pick_contour_color_BUTTON = tk.Button(instance, bg="#2E86C1", text="", font=("Helvetica", 8), command = lambda: self.update_contour_color(), width=5)
+        self.active_contour_LABEL = tk.Label(instance, font=("Helvetica", right_side_panel_fontsize), text="Active contour: #")
+        self.increase_active_contour_BUTTON = tk.Button(instance, text="˄", font=("Helvetica", 10), command = lambda: self.set_active_contour('+'), width=5)
+        self.decrease_active_contour_BUTTON = tk.Button(instance, text="˅", font=("Helvetica", 10), command = lambda: self.set_active_contour('-'), width=5)
+        self.add_new_contour_BUTTON = tk.Button(instance, text="+", font=("Helvetica", 10), command = lambda: self.add_new_contour(), width=5)
+        self.delete_active_contour_BUTTON = tk.Button(instance, text="del", font=("Helvetica", 8), command = lambda: self.remove_contour(), width=5)
+        self.select_active_contour_BUTTON = tk.Button(instance, text="Select contour", font=("Helvetica", 8), command = lambda: self.toggle_select_contour(), width=12)
+        #endregion 
 
-        self.extract_LABEL = tk.Label(instance, font=("Helvetica", right_side_panel_fontsize), text="%s px" % 'wip')
-        self.extract_LABEL.grid(row = 16, column = 1, columnspan = 2)
 
-
-        self.extract_button = tk.Button(instance, text="Extract", font=("Helvetica", right_side_panel_fontsize), command = lambda: self.extract_particles(), width=10)
-        self.extract_button.grid(row = 20, column = 1, columnspan = 2)
-
+        #region Pack widgets 
         viewport_frame.grid(row = 1, column = 0, rowspan = 100)
+
+        ## MRC INFO
+        current_row = 1
+        self.iminfo_header.grid(row = current_row, column = 1, columnspan = 2) #, sticky = (tk.N, tk.W))
+        current_row += 1
+        self.MRC_dimensions_LABEL.grid(row = current_row, column = 1, columnspan = 2)
+        current_row += 1
+        self.MRC_angpix_LABEL.grid(row = current_row, column = 1, columnspan = 2)
+        current_row += 1
+        self.MRC_displayed_angpix_LABEL.grid(row = current_row, column = 1, columnspan = 2)
+
+        ## DISPLAY SETTINGS
+        current_row += 1
+        self.separator.grid(row=current_row, column =1, columnspan = 2, sticky=tk.EW)
+        current_row += 1
+        self.settings_header.grid(row = current_row, column = 1, columnspan = 2) #, sticky = (tk.N, tk.W))
+        current_row += 1
+        self.scale_LABEL.grid(row = current_row, column = 1, sticky = (tk.N, tk.E))
+        self.scale_ENTRY.grid(row = current_row, column = 2, sticky = (tk.N, tk.W))
+        current_row += 1
+        self.lowpass_threshold_LABEL.grid(row = current_row, column = 1, sticky = (tk.N, tk.E))
+        self.lowpass_threshold_ENTRY.grid(row = current_row, column = 2, sticky = (tk.N, tk.W))
+        current_row += 1
+        self.sigma_contrast_LABEL.grid(row = current_row, column = 1, sticky = (tk.N, tk.E))
+        self.sigma_contrast_ENTRY.grid(row = current_row, column = 2, sticky = (tk.N, tk.W))
+
+        ## CONTOUR REGION
+        current_row += 1
+        self.separator2.grid(row=current_row, column =1, columnspan = 2, sticky=tk.EW)
+        current_row += 1
+        self.optional_header.grid(row = current_row, column = 1, columnspan = 2) #, sticky = (tk.N, tk.W))
+        current_row += 1
+        self.show_picks_TOGGLE.grid(row = current_row, column = 1, columnspan = 2, sticky = (tk.N, tk.W))
+        current_row += 1
+        self.picks_diameter_LABEL.grid(row = current_row, column = 1, sticky = (tk.N, tk.E))
+        self.picks_diameter_ENTRY.grid(row = current_row, column = 2, sticky = (tk.N, tk.W))
+        current_row += 1
+        self.pick_contour_color_LABEL.grid(row = current_row, column = 1)
+        self.pick_contour_color_BUTTON.grid(row = current_row, column = 2)
+        current_row +=1 
+        self.active_contour_LABEL.grid(row = current_row, column = 1, columnspan=2)
+        current_row += 1
+        self.decrease_active_contour_BUTTON.grid(row = current_row, column = 1)
+        self.increase_active_contour_BUTTON.grid(row = current_row, column = 2)
+        current_row +=1
+        self.add_new_contour_BUTTON.grid(row = current_row, column = 1)
+        self.delete_active_contour_BUTTON.grid(row = current_row, column = 2)
+        current_row += 1
+        self.select_active_contour_BUTTON.grid(row = current_row, column = 1, columnspan=2)
+        current_row +=1 
+        self.write_contours_BUTTON.grid(row = current_row, column = 1, columnspan = 2)
+
+        #endregion 
 
         scrollable_frame, viewport_canvas = self.initialize_scrollable_window(self.viewport_frame)
 
         ## LOAD AN INITIAL MRC FILE
 
         ## Pack the image data into the MrcData object
-        self.mrcdata = MrcData(self.image_name, self.scale_factor, self.lowpass_threshold, self.sigma_contrast)
+        self.mrcdata = MrcData(self.image_name, self.scale_factor, self.lowpass_threshold, self.sigma_contrast, input_threads, input_contour_file)
         # self.next_img('none')
         self.load_img()
 
@@ -570,10 +1345,20 @@ class MainUI:
         self.picks_diameter_ENTRY.bind('<Return>', lambda event: self.pick_diameter_updated())
         self.picks_diameter_ENTRY.bind('<KP_Enter>', lambda event: self.pick_diameter_updated())
 
+        ## button events are bound at the add_canvas function
+        # self.instance.bind("<ButtonPress-3>", self.on_right_mouse_press)
+        # self.instance.bind("<ButtonRelease-3>", self.on_right_mouse_release)
 
-        ## PANEL INSTANCES
-        # self.optionPanel_instance = None
         return
+
+    def toggle_select_contour(self):
+        if self.SELECT_CONTOUR_LEFT_CLICK:
+            self.SELECT_CONTOUR_LEFT_CLICK = False
+        else:
+            self.SELECT_CONTOUR_LEFT_CLICK = True
+
+        self.draw_image_coordinates()
+        return 
 
     def create_gif_animation(self, FORMAT = 'unidirectional'):
         print(" Creating GIF:")
@@ -609,10 +1394,72 @@ class MainUI:
         print(" ... complete. Saved as: %s" % output_fname)
         return 
 
-    def extract_particles(self):
-        self.mrcdata.extract_particles(self.picks_diameter)
+    def write_contours_file(self):
+        print(" WIP :: Functionality ongoing ")
+        suggested_name = os.path.splitext(os.path.split(self.image_name)[1])[0] + "_CONTOUR.txt"
+        filetypes = [("Text","*.txt"),("All Files","*.*")]
+        save_path = asksaveasfilename(parent = self.instance, initialfile = "%s" % suggested_name, defaultextension=".star", filetypes=filetypes)        
+        self.mrcdata.write_contour_file(save_path)
+        
         return 
- 
+
+    def update_contour_color(self):
+        # self.mrcdata.extract_particles(self.picks_diameter)
+        selected_color = colorchooser.askcolor(title='Choose a color for active contour:')
+        # active_colors = 
+
+        selected_rgb, selected_hex = selected_color
+
+        if selected_hex is not None: 
+            print(" Update contour color :: ",selected_color, type(selected_color))
+            self.mrcdata.set_contour_color(self.ACTIVE_CONTOUR, selected_hex)
+
+        self.load_img()
+
+        return 
+
+    def set_active_contour(self, i):
+        contour_data = self.mrcdata.contour_data
+        num_contours = len(contour_data)
+
+        if num_contours == 0:
+            return 
+
+        if i == "+":
+            i = int(self.ACTIVE_CONTOUR) + 1
+        elif i == '-':
+            i = int(self.ACTIVE_CONTOUR) - 1
+        else:
+            i = int(i)
+
+        if i < 0:
+            i = 0
+        elif i > num_contours:
+            i = num_contours
+
+        print(" Set active contour : ", i)
+        ## check how many contours are cached 
+
+        ## if there exists a contour for the given index, set it as the active one 
+        if str(i) in contour_data:
+            self.ACTIVE_CONTOUR = i
+
+        self.load_img()
+
+        return 
+
+    def add_new_contour(self):
+        new_contour_index = self.mrcdata.create_contour()
+        self.ACTIVE_CONTOUR = new_contour_index
+        self.load_img()
+        return 
+
+    def remove_contour(self):
+        nearby_contour = self.mrcdata.delete_contour(self.ACTIVE_CONTOUR)
+        self.ACTIVE_CONTOUR = nearby_contour
+        self.load_img()
+        return 
+
     def save_jpg(self):
         ## WIP 
         suggested_jpg_fname = os.path.splitext(self.image_name)[0] + ".jpg"
@@ -667,7 +1514,7 @@ class MainUI:
         canvas = self.displayed_widgets[0]
 
         ## delete any pre-existing coordinates if already drawn
-        canvas.delete('particle_positions')
+        canvas.delete('coordinate_positions')
 
         ## check if we are allowed to draw coordinates before proceeding
         if self.SHOW_PICKS.get() == False:
@@ -678,17 +1525,52 @@ class MainUI:
         box_width = self.picks_diameter / display_angpix
         box_halfwidth = int(box_width / 2)
 
-        # for coordinate in self.coordinates:
-        if str(self.slice_index) in self.mrcdata.coordinates_raw:
-            for coordinate in self.mrcdata.coordinates_raw[str(self.slice_index)]:
-                ## each coordinate is the center of a box, thus we need to offset by half the gif_box_width pixel length to get the bottom left and top right of the rectangle
-                x0 = int(coordinate[0] * self.mrcdata.scale_factor) - box_halfwidth
-                y0 = int(coordinate[1] * self.mrcdata.scale_factor) - box_halfwidth
-                x1 = int(coordinate[0] * self.mrcdata.scale_factor) + box_halfwidth
-                y1 = int(coordinate[1] * self.mrcdata.scale_factor) + box_halfwidth #y0 - img_box_size # invert direction of box to take into account x0,y0 are at bottom left, not top left
-                # canvas.create_rectangle(x0, y0, x1, y1, outline='red', width=1, tags='particle_positions')
-                canvas.create_oval(x0, y0, x1, y1, outline=self.picks_color, width=2, tags='particle_positions')
-        if DEBUG: print(" %s image coordinates drawn onto canvas" % len(self.coordinates))
+        if len(self.mrcdata.contour_data) > 0:
+            for c_str in self.mrcdata.contour_data:
+                c_int = int(c_str)
+                points = self.mrcdata.contour_data[c_str][0]
+                hex_color = self.mrcdata.contour_data[c_str][1]
+
+
+                # ## set color based on contour value 
+                # hue = c_int / len(self.mrcdata.contour_data)
+                # r, g, b = colorsys.hsv_to_rgb(hue, 0.75, 0.90)
+                # ## Convert 0.0-1.0 floats to a standard Hex code
+                # hex_color = f"#{int(r*255):02x}{int(g*255):02x}{int(b*255):02x}"
+
+                ## search the points for those that are on the same z slice 
+                for x,y,z in points:
+                    x = int(x)
+                    y = int(y)
+                    z = int(z)
+                    # print(" matching point for this slice = ", x, y, z)
+                    if self.slice_index == z:
+                        
+                        ## display this point 
+                        ## each coordinate is the center of a box, thus we need to offset by half the width to get the bottom left and top right of the rectangle
+                        x0 = int(x * self.mrcdata.scale_factor) - box_halfwidth
+                        y0 = int(y * self.mrcdata.scale_factor) - box_halfwidth
+                        x1 = int(x * self.mrcdata.scale_factor) + box_halfwidth
+                        y1 = int(y * self.mrcdata.scale_factor) + box_halfwidth 
+                        # canvas.create_rectangle(x0, y0, x1, y1, outline='red', width=1, tags='coordinate_positions')
+                        canvas.create_oval(x0, y0, x1, y1, outline=hex_color, width=2, tags='coordinate_positions')
+                        ## also draw a highlight for the currently active contour under editing 
+                        if c_int == self.ACTIVE_CONTOUR and self.SELECT_CONTOUR_LEFT_CLICK == False:
+                            canvas.create_rectangle(x0, y0, x1, y1, outline=hex_color, width=3, tags='coordinate_positions')
+
+
+
+        # if str(self.slice_index) in self.mrcdata.coordinates_raw:
+        #     for coordinate in self.mrcdata.coordinates_raw[str(self.slice_index)]:
+        #         ## each coordinate is the center of a box, thus we need to offset by half the gif_box_width pixel length to get the bottom left and top right of the rectangle
+        #         x0 = int(coordinate[0] * self.mrcdata.scale_factor) - box_halfwidth
+        #         y0 = int(coordinate[1] * self.mrcdata.scale_factor) - box_halfwidth
+        #         x1 = int(coordinate[0] * self.mrcdata.scale_factor) + box_halfwidth
+        #         y1 = int(coordinate[1] * self.mrcdata.scale_factor) + box_halfwidth #y0 - img_box_size # invert direction of box to take into account x0,y0 are at bottom left, not top left
+        #         # canvas.create_rectangle(x0, y0, x1, y1, outline='red', width=1, tags='coordinate_positions')
+        #         canvas.create_oval(x0, y0, x1, y1, outline=self.picks_color, width=2, tags='coordinate_positions')
+        # if DEBUG: print(" %s image coordinates drawn onto canvas" % len(self.coordinates))
+
         return
 
     def draw_resolution_ring(self, pixel_coordinate):
@@ -734,14 +1616,37 @@ class MainUI:
     def on_left_mouse_down(self, x, y, DEBUG = False):
         """ Add coordinates to the dictionary at the position of the cursor, then call a redraw.
         """
-        mouse_position = x, y
+        # mouse_position = x, y
 
-        if DEBUG: print(" Add coordinate: x, y =", mouse_position[0], mouse_position[1])
+        # if DEBUG: print(" Add coordinate: x, y =", mouse_position[0], mouse_position[1])
+        print(" Left-clicked position: ", x, y)
 
-        self.mrcdata.add_coordinate(self.slice_index, x, y, self.picks_diameter)
+        if self.SELECT_CONTOUR_LEFT_CLICK:
+            ## look for the nearest contour and make that one the active contour
+            match = self.mrcdata.get_nearest_contour(x,y, self.slice_index)
+            self.ACTIVE_CONTOUR = match
+            self.SELECT_CONTOUR_LEFT_CLICK = False
+            self.draw_image_coordinates()
+            self.update_display_widgets()
+            return 
+
+        # self.mrcdata.add_coordinate(self.slice_index, x, y, self.picks_diameter)
+        self.mrcdata.add_contour_point(self.ACTIVE_CONTOUR, x, y, self.slice_index)
         self.draw_image_coordinates()
 
         return
+
+    def on_right_mouse_press(self, event, DEBUG = True):
+
+        self.RIGHT_MOUSE_PRESSED = True
+
+        x, y = event.x, event.y
+        print(" Right-clicked position: ", x, y)
+
+        self.mrcdata.remove_contour_point(self.ACTIVE_CONTOUR, self.slice_index)
+        self.draw_image_coordinates()
+        return 
+
 
     def load_file(self):
         """ Permits the system browser to be launched to select an image
@@ -979,7 +1884,7 @@ class MainUI:
         """ Updates the input widgets on the main GUI to take on the values of the global dictionary.
             Mainly used after loading a new settings file.
         """
-        self.instance.title("Tomography picker :: " + self.mrcdata.fname)
+        self.instance.title("Tiltseries picker :: " + self.mrcdata.fname)
 
         self.scale_ENTRY.delete(0, tk.END)
         self.scale_ENTRY.insert(0,self.scale_factor)
@@ -997,7 +1902,11 @@ class MainUI:
         self.MRC_angpix_LABEL['text'] = "%s Å/px" % (self.pixel_size)
         self.MRC_displayed_angpix_LABEL['text'] = "Display @ %0.2f Å/px" % (self.pixel_size / self.scale_factor)
 
-        self.extract_LABEL['text'] = "%s px" % (int(self.picks_diameter / self.pixel_size) - 1)
+        # self.extract_LABEL['text'] = "%s px" % (int(self.picks_diameter / self.pixel_size) - 1)
+
+        self.active_contour_LABEL['text'] = "Active contour: # %s" % int(self.ACTIVE_CONTOUR)
+        self.pick_contour_color_BUTTON.config(bg=self.mrcdata.get_contour_color(self.ACTIVE_CONTOUR))
+
 
         return
 
@@ -1092,16 +2001,20 @@ class MainUI:
 
         return w, h
 
-    def canvas_callback(self, event, DEBUG = False):
+    def canvas_callback(self, event, DEBUG = True):
         """ Tie events for specific canvases by adding this callback
         """
         if DEBUG: print (" Clicked ", event.widget, "at", event.x, event.y)
 
+        print(event, type(event))
         for canvas_obj in self.displayed_widgets:
             if event.widget == canvas_obj:
                 # print("MATCH = ", canvas_obj)
                 # self.toggle_canvas(canvas_obj)
-                self.on_left_mouse_down(event.x, event.y)
+                if event.num == 1:
+                    self.on_left_mouse_down(event.x, event.y)
+                elif event.num == 3: 
+                    self.on_right_mouse_press(event)
         return
 
     def add_canvas(self, parent, img_obj = None, row = 0, col = 0, canvas_reference = [], img_reference = []):
@@ -1110,12 +2023,14 @@ class MainUI:
         ## prepare the tk.Canvas object
         c = tk.Canvas(parent, width = 150, height = 150, background="gray")
 
-        if img_obj != None:
+        if img_obj is not None:
             ## add the object to the scope of the class by making it a reference to a variable
             img_reference.append(img_obj)
             self.load_img_on_canvas(c, img_obj)
         ## add a on-click callback
         c.bind("<ButtonPress-1>", self.canvas_callback)
+        c.bind("<ButtonPress-3>", self.canvas_callback)
+        # c.bind("<ButtonRelease-3>", self.canvas_callback)
         ## pack the widget into the data parent frame
         c.grid(row = row, column = col)
 
@@ -1163,46 +2078,6 @@ class MainUI:
         canvas.config(width=x - 1, height=y - 1)
         return
 
-
-def parse_cmdline(cmds):
-    ## check for help flag 
-    for cmd in cmds:
-        if cmd in ['-h', '--h', '--help', '-help']:
-            print(" Help flag called: %s" % cmd)
-            usage()
-            sys.exit()
-
-    ## set up return variable defaults  
-    scale = 0.2 
-    lowpass = 10 
-    sigma = 3
-    input_file = None
-
-    ## parse through the commandline entries for specific flags 
-    for i in range(len(cmds)):
-        cmd = cmds[i]
-
-        ## check for input .MRCS or .MRC file 
-        if cmd[-5:].lower() == '.mrcs' or cmd[-4:].lower() == '.mrc':
-            print(" Input file detected: %s" % cmd)
-            input_file = cmd
-
-        if cmd == '--scale':
-            scale = cast_flag_input_to_type(cmds, i, float())
-
-        if cmd == '--lowpass':
-            lowpass = cast_flag_input_to_type(cmds, i, int())
-
-        if cmd == '--sigma':
-            sigma = cast_flag_input_to_type(cmds, i, float())
-
-    ## sanity check necessary inputs are populated 
-    if input_file == None:
-        print(" No input .MRC/.MRCS file was given!")
-        usage()
-        sys.exit()
-
-    return scale, lowpass, sigma, input_file
 
 def cast_flag_input_to_type(cmdline, flag_index, dtype):
     """
@@ -1265,32 +2140,11 @@ def cast_flag_input_to_type(cmdline, flag_index, dtype):
 ### RUN BLOCK
 ##########################
 if __name__ == '__main__':
-    import tkinter as tk
-    from tkinter.filedialog import askopenfilename
-    from tkinter.filedialog import asksaveasfilename
-    from tkinter.messagebox import showerror
-    from tkinter import ttk
-    import numpy as np
-    import os, sys, copy
-    import time
-    try:
-        from PIL import Image as PIL_Image
-        from PIL import ImageTk
-    except:
-        print("Problem importing PIL, try installing Pillow via:")
-        print("   $ pip install --upgrade Pillow")
 
-    import mrcfile
-    try:
-        import cv2 ## for resizing images with a scaling factor
-    except:
-        print("Could not import cv2, try installing OpenCV via:")
-        print("   $ pip install opencv-python")
-
-    input_scale, input_lowpass, input_sigma, input_file = parse_cmdline(sys.argv)
+    input_scale, input_lowpass, input_sigma, input_file, threads, contour_file = parse_cmdline(sys.argv)
 
     usage()
 
     root = tk.Tk()
-    app = MainUI(root, input_scale, input_lowpass, input_sigma, input_file)
+    app = MainUI(root, input_scale, input_lowpass, input_sigma, input_file, threads, contour_file)
     root.mainloop()

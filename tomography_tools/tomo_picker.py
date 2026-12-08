@@ -1355,15 +1355,17 @@ class MainUI:
         self.picks_diameter_ENTRY.bind('<Return>', lambda event: self.pick_diameter_updated())
         self.picks_diameter_ENTRY.bind('<KP_Enter>', lambda event: self.pick_diameter_updated())
 
-        self.instance.bind("<ButtonPress-3>", self.on_right_mouse_press)
-        self.instance.bind("<ButtonRelease-3>", self.on_right_mouse_release)
         self.instance.bind("<Motion>", self.on_mouse_motion)
         self.instance.bind("<MouseWheel>", self.MouseWheelHandler) # Windows, Mac: Binding to <MouseWheel> is being used
         self.instance.bind("<Button-4>", self.MouseWheelHandler) # Linux: Binding to <Button-4> and <Button-5> is being used
         self.instance.bind("<Button-5>", self.MouseWheelHandler)
         self.instance.bind("<ButtonPress-2>", self.on_middle_mouse_press)
         self.instance.bind("<ButtonRelease-2>", self.on_middle_mouse_release)
+        ## moved the left/right clicks to the add_canvas() function, so it is tied to clicks on the canvas, not the entire program itself 
         # self.instance.bind("<ButtonRelease-1>", self.on_left_mouse_release)
+        # self.instance.bind("<ButtonPress-3>", self.on_right_mouse_press)
+        # self.instance.bind("<ButtonRelease-3>", self.on_right_mouse_release)
+
 
         if not coord_file is None:
             self.load_star_coordinates(coord_file)
@@ -2082,7 +2084,7 @@ class MainUI:
 
         return w, h
 
-    def canvas_click_callback(self, event, DEBUG = False):
+    def canvas_click_callback(self, event, DEBUG = True):
         """ Tie events for specific canvases by adding this callback
         """
         if DEBUG: print (" Clicked ", event.widget, "at", event.x, event.y)
@@ -2092,6 +2094,7 @@ class MainUI:
                 # print("MATCH = ", canvas_obj)
                 # self.toggle_canvas(canvas_obj)
                 self.on_left_mouse_down(event.x, event.y)
+
         return
 
     def canvas_release_callback(self, event, DEBUG = False):
