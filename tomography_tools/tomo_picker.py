@@ -50,7 +50,7 @@ def parse_cmdline(cmds):
             sys.exit()
 
     ## set up return variable defaults  
-    scale = 0.2 
+    scale = 1
     lowpass = -1
     sigma = 3
     input_file = None
@@ -67,16 +67,16 @@ def parse_cmdline(cmds):
             input_file = cmd
 
         if cmd == '--scale':
-            scale = cast_flag_input_to_type(cmds, i, float())
+            scale = cast_flag_input_to_type(cmds, i, float(), DEFAULT=scale)
 
         if cmd == '--lowpass':
-            lowpass = cast_flag_input_to_type(cmds, i, int())
+            lowpass = cast_flag_input_to_type(cmds, i, int(), DEFAULT=lowpass)
 
         if cmd == '--sigma':
-            sigma = cast_flag_input_to_type(cmds, i, float())
+            sigma = cast_flag_input_to_type(cmds, i, float(), DEFAULT=sigma)
 
         if cmd == '--threads' or cmd == '--j':
-            threads = cast_flag_input_to_type(cmds, i, int())
+            threads = cast_flag_input_to_type(cmds, i, int(), DEFAULT=threads)
 
         if cmd == '--star':
             coord_file = cast_flag_input_to_type(cmds, i, str())
@@ -90,12 +90,13 @@ def parse_cmdline(cmds):
 
     return scale, lowpass, sigma, input_file, threads, coord_file
 
-def cast_flag_input_to_type(cmdline, flag_index, dtype):
+def cast_flag_input_to_type(cmdline, flag_index, dtype, DEFAULT = None):
     """
     PARAMETERS 
         cmdline = the list of commands given by sys.argv
         flag_index = the index of the flag in question 
         dtype = an example of the type we wish to cast to (e.g. float(), 0.25, bool, ...)
+        DEFAULT = optional parameter to pass in a default value, so failure mode will return this default 
     RETURNS 
         user_input_as_type = the input casted to the given dtype
         ... otherwise will crash with useful output to the user 
@@ -113,7 +114,10 @@ def cast_flag_input_to_type(cmdline, flag_index, dtype):
                 print(" %s flag detected: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
             except:
                 print(" %s flag was given an unexpected input: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
-                sys.exit()
+                if not DEFAULT is None:
+                    return DEFAULT
+                else:
+                    sys.exit()
 
         ## Int type
         if isinstance(dtype, int):
@@ -122,7 +126,10 @@ def cast_flag_input_to_type(cmdline, flag_index, dtype):
                 print(" %s flag detected: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
             except:
                 print(" %s flag was given an unexpected input: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
-                sys.exit()
+                if not DEFAULT is None:
+                    return DEFAULT
+                else:
+                    sys.exit()
 
         ## String type
         if isinstance(dtype, str):
@@ -187,10 +194,10 @@ def usage():
     print("    $ tomo_picker.py  <input>.mrcs")
     print("------------------------------------------------------------------------------------------------")
     print(" Can set options on loadup to bypass defaults: ")
-    print("           --scale (0.2) : rescale displayed frame images by a value in range (0,inf)")
+    print("             --scale (1) : rescale displayed frame images by a value in range (0,inf)")
     print("          --lowpass (-1) : apply a lowpass filter; -1 turns off filtering (faster)")
     print("             --sigma (3) : set sigma filter contrast ")
-    print("      --threads, --j (8) : set number of cores to use (1 = no parallelization) ")
+    print("      --threads, --j (6) : set number of cores to use (1 = no parallelization) ")
     print("               --star () : give an input .star file with coordinates to load on startup")
     print("------------------------------------------------------------------------------------------------")
     print(" Keyboard shortcuts: ")
@@ -1362,9 +1369,9 @@ class MainUI:
         self.instance.bind("<ButtonPress-2>", self.on_middle_mouse_press)
         self.instance.bind("<ButtonRelease-2>", self.on_middle_mouse_release)
         ## moved the left/right clicks to the add_canvas() function, so it is tied to clicks on the canvas, not the entire program itself 
-        # self.instance.bind("<ButtonRelease-1>", self.on_left_mouse_release)
-        # self.instance.bind("<ButtonPress-3>", self.on_right_mouse_press)
-        # self.instance.bind("<ButtonRelease-3>", self.on_right_mouse_release)
+        self.instance.bind("<ButtonRelease-1>", self.on_left_mouse_release)
+        self.instance.bind("<ButtonPress-3>", self.on_right_mouse_press)
+        self.instance.bind("<ButtonRelease-3>", self.on_right_mouse_release)
 
 
         if not coord_file is None:

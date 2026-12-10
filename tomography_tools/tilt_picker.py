@@ -91,16 +91,16 @@ def parse_cmdline(cmds):
             input_file = cmd
 
         if cmd == '--scale':
-            scale = cast_flag_input_to_type(cmds, i, float())
+            scale = cast_flag_input_to_type(cmds, i, float(), DEFAULT=scale)
 
         if cmd == '--lowpass':
-            lowpass = cast_flag_input_to_type(cmds, i, int())
+            lowpass = cast_flag_input_to_type(cmds, i, int(), DEFAULT=lowpass)
 
         if cmd == '--sigma':
-            sigma = cast_flag_input_to_type(cmds, i, float())
+            sigma = cast_flag_input_to_type(cmds, i, float(), DEFAULT=sigma)
 
         if cmd == '--threads' or cmd == '--j':
-            threads = cast_flag_input_to_type(cmds, i, int())
+            threads = cast_flag_input_to_type(cmds, i, int(), DEFAULT=threads)
 
         if cmd == '--i':
             input_contour_file = cast_flag_input_to_type(cmds, i, str())
@@ -113,6 +113,70 @@ def parse_cmdline(cmds):
         sys.exit()
 
     return scale, lowpass, sigma, input_file, threads, input_contour_file
+
+def cast_flag_input_to_type(cmdline, flag_index, dtype, DEFAULT = None):
+    """
+    PARAMETERS 
+        cmdline = the list of commands given by sys.argv
+        flag_index = the index of the flag in question 
+        dtype = an example of the type we wish to cast to (e.g. float(), 0.25, bool, ...)
+        DEFAULT = optional parameter to pass in a default value, so failure mode will return this default 
+    RETURNS 
+        user_input_as_type = the input casted to the given dtype
+        ... otherwise will crash with useful output to the user 
+    """
+    ## set up the return variable 
+    user_input_as_type = None 
+    ## ensure there is an input given for the flag at the subsequent index 
+    if len(cmdline) > flag_index + 1:
+        ## if there is room for an input, try casting it to the correct type by checking the dtype given 
+
+        ## Float type
+        if isinstance(dtype, float):
+            try:
+                user_input_as_type = float(cmdline[flag_index + 1])
+                print(" %s flag detected: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
+            except:
+                print(" %s flag was given an unexpected input: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
+                if not DEFAULT is None:
+                    return DEFAULT
+                else:
+                    sys.exit()
+
+        ## Int type
+        if isinstance(dtype, int):
+            try:
+                user_input_as_type = int(cmdline[flag_index + 1])
+                print(" %s flag detected: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
+            except:
+                print(" %s flag was given an unexpected input: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
+                if not DEFAULT is None:
+                    return DEFAULT
+                else:
+                    sys.exit()
+
+        ## String type
+        if isinstance(dtype, str):
+            try:
+                user_input_as_type = str(cmdline[flag_index + 1])
+                print(" %s flag detected: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
+            except:
+                print(" %s flag was given an unexpected input: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
+                sys.exit()
+
+        ## Bool type
+        if isinstance(dtype, bool):
+            try:
+                user_input_as_type = bool(cmdline[flag_index + 1])
+                print(" %s flag detected: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
+            except:
+                print(" %s flag was given an unexpected input: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
+                sys.exit()
+    else:
+        print(" %s flag was given with no input!" % cmdline[flag_index])
+        sys.exit()
+
+    return user_input_as_type
 
 def sigma_contrast(im_array, sigma, DEBUG = False):
     """ Rescale the image intensity levels to a range defined by a sigma value (the # of
@@ -2078,63 +2142,6 @@ class MainUI:
         canvas.config(width=x - 1, height=y - 1)
         return
 
-
-def cast_flag_input_to_type(cmdline, flag_index, dtype):
-    """
-    PARAMETERS 
-        cmdline = the list of commands given by sys.argv
-        flag_index = the index of the flag in question 
-        dtype = an example of the type we wish to cast to (e.g. float(), 0.25, bool, ...)
-    RETURNS 
-        user_input_as_type = the input casted to the given dtype
-        ... otherwise will crash with useful output to the user 
-    """
-    ## set up the return variable 
-    user_input_as_type = None 
-    ## ensure there is an input given for the flag at the subsequent index 
-    if len(cmdline) > flag_index + 1:
-        ## if there is room for an input, try casting it to the correct type by checking the dtype given 
-
-        ## Float type
-        if isinstance(dtype, float):
-            try:
-                user_input_as_type = float(cmdline[flag_index + 1])
-                print(" %s flag detected: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
-            except:
-                print(" %s flag was given an unexpected input: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
-                sys.exit()
-
-        ## Int type
-        if isinstance(dtype, int):
-            try:
-                user_input_as_type = int(cmdline[flag_index + 1])
-                print(" %s flag detected: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
-            except:
-                print(" %s flag was given an unexpected input: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
-                sys.exit()
-
-        ## String type
-        if isinstance(dtype, str):
-            try:
-                user_input_as_type = str(cmdline[flag_index + 1])
-                print(" %s flag detected: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
-            except:
-                print(" %s flag was given an unexpected input: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
-                sys.exit()
-
-        ## Bool type
-        if isinstance(dtype, bool):
-            try:
-                user_input_as_type = bool(cmdline[flag_index + 1])
-                print(" %s flag detected: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
-            except:
-                print(" %s flag was given an unexpected input: %s" % (cmdline[flag_index], cmdline[flag_index + 1]))
-                sys.exit()
-    else:
-        print(" %s flag was given with no input!" % cmdline[flag_index])
-        sys.exit()
-
-    return user_input_as_type
 
 ##########################
 ### RUN BLOCK
